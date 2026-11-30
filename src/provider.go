@@ -14,6 +14,7 @@ import (
 type warmResult struct {
 	Provider   string     `json:"provider"`
 	Model      string     `json:"model"`
+	Source     string     `json:"source,omitempty"`
 	StatusCode int        `json:"status_code,omitempty"`
 	Success    bool       `json:"success"`
 	LatencyMS  int64      `json:"latency_ms"`

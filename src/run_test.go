@@ -25,6 +25,7 @@ func TestRunProviderSelection(t *testing.T) {
 			}))
 			defer endpoint.Close()
 			first, second := validAccount("first"), validAccount("second")
+			first.Paused = true
 			first.APIURL, second.APIURL = endpoint.URL, endpoint.URL
 			host := &fakeCPAHost{}
 			if pluginMode {
@@ -76,7 +77,7 @@ func TestRunProviderSelection(t *testing.T) {
 				Results []warmResult `json:"results"`
 				Status  Status       `json:"status"`
 			}
-			if err := json.Unmarshal(body, &response); err != nil || code != 200 || len(response.Results) != 1 || response.Results[0].Provider != first.Provider || !response.Results[0].Success {
+			if err := json.Unmarshal(body, &response); err != nil || code != 200 || len(response.Results) != 1 || response.Results[0].Provider != first.Provider || !response.Results[0].Success || response.Results[0].Source != "manual" {
 				t.Fatalf("selected warmup failed: %d %s", code, body)
 			}
 			if manualCalls.Load() != 1 || len(host.calls) != 0 {
@@ -97,7 +98,7 @@ func TestRunProviderSelection(t *testing.T) {
 			for _, body := range []string{"", "{}"} {
 				code, raw := run(body)
 				_ = json.Unmarshal(raw, &response)
-				if code != 200 || len(response.Results) != 2 {
+				if code != 200 || len(response.Results) != 2 || response.Results[0].Source != "manual" || response.Results[1].Source != "manual" {
 					t.Fatalf("all-provider compatibility failed: %s", raw)
 				}
 			}
@@ -152,12 +153,15 @@ func TestLatestResultsSurviveScheduleRestartRenameAndRemoval(t *testing.T) {
 	if len(results) != 2 || !results[0].FinishedAt.Equal(legacyTime) || !results[1].FinishedAt.After(legacyTime) {
 		t.Fatalf("scheduled warmup overwrote unrelated result: %+v", results)
 	}
+	if results[0].Source != "" || results[1].Source != "schedule:test" {
+		t.Fatal("scheduled source was lost or legacy source was invented")
+	}
 	w.Stop()
 	reloaded := newWarmer(http.DefaultClient)
 	reloaded.Configure(cfg)
 	defer reloaded.Stop()
 	got := reloaded.Status().LastResults
-	if len(got) != 2 || !got[0].FinishedAt.Equal(*results[0].FinishedAt) || !got[1].FinishedAt.Equal(*results[1].FinishedAt) {
+	if len(got) != 2 || !got[0].FinishedAt.Equal(*results[0].FinishedAt) || !got[1].FinishedAt.Equal(*results[1].FinishedAt) || got[1].Source != "schedule:test" {
 		t.Fatal("restart lost per-provider timestamps")
 	}
 	reloaded.RenameProviders(map[string]string{first.Provider: "renamed"})

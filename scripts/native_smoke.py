@@ -109,9 +109,12 @@ def main(library):
             config = endpoint("GET", "config")
             assert not config["accounts"]
             config["accounts"] = [{"provider": "native-test", "source": "cpa", "auth_id": "native-account",
-                                   "cpa_provider": "codex", "model": "smoke-model", "prompt": "hello"}]
+                                   "cpa_provider": "codex", "model": "smoke-model", "prompt": "hello", "paused": True}]
             assert endpoint("PUT", "config", config)["config"]["accounts"][0]["auth_id"] == "native-account"
-            assert endpoint("POST", "run")["results"][0]["success"]
+            status = endpoint("GET", "status")
+            assert status["schedules"][0]["paused"] and not status["schedules"][0]["runs"]
+            result = endpoint("POST", "run")["results"][0]
+            assert result["success"] and result["source"] == "manual"
             assert len(executions) == 1 and not failures, failures
             assert Path(directory, "config.yaml").is_file() and Path(directory, "state.json").is_file()
             rpc("plugin.quiesce", {})

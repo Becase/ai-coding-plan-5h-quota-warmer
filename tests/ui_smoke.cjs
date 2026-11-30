@@ -43,6 +43,8 @@ async function createPage(pluginMode, options = {}) {
   const requests = [];
   let config = { timezone: 'Asia/Shanghai', max_log_entries: 200, schedules: [{ id: 'custom', at: '09:17' }], accounts: structuredClone(options.initialAccounts || []) };
   let status = options.status || { running: false, schedules: [], last_results: [] };
+  const currentStatus = () => ({ ...status, schedules: (status.schedules || []).map(group => ({ ...group,
+    paused: Boolean(config.accounts.find(account => account.provider === group.provider)?.paused) })) });
   const models = {
     'selected/account+one@example.com': [{ id: 'codex-model', display_name: 'Codex model' }],
     'other-account': [{ id: 'antigravity-model' }],
@@ -68,16 +70,17 @@ async function createPage(pluginMode, options = {}) {
     let payload = {};
     if (endpoint === '/api/meta') payload = { management_enabled: true, default_schedules: defaults };
     else if (endpoint === '/api/config' && requestOptions.method === 'PUT') {
+      if (options.configError) return reply({ message: 'test config save failed' }, 500);
       config = JSON.parse(requestOptions.body); payload = { config };
     } else if (endpoint === '/api/config') payload = config;
-    else if (endpoint === '/api/status') payload = status;
+    else if (endpoint === '/api/status') payload = currentStatus();
     else if (endpoint === '/api/run') {
       if (options.delayedRun) await new Promise(resolve => { options.releaseRun = resolve; });
       if (options.runError) return reply({ message: 'test warmup failed' }, 409);
       status = options.runStatus || status;
-      payload = { results: status.last_results?.slice(0, 1), status };
+      payload = { results: status.last_results?.slice(0, 1), status: currentStatus() };
     }
-    else if (endpoint === '/api/logs') payload = { logs: [] };
+    else if (endpoint === '/api/logs') payload = { logs: options.logs || [] };
     else if (endpoint === '/api/accounts') payload = { accounts: [
       { id: 'selected/account+one@example.com', provider: 'codex', name: 'CPA account' },
       { id: 'other-account', provider: 'antigravity', name: 'Other account' },
@@ -319,6 +322,59 @@ async function providerWarmupControls() {
   assert(busy.get('next-runs').children.filter(node => node.className === 'provider-heading').every(node => node.children[1].disabled));
 }
 
+async function pauseAndExecutionSources() {
+  const accounts = [{ provider: 'first', alias: 'First alias', model: 'm', schedules: [{ id: 'personal', at: '04:30' }] }, { provider: 'second', model: 'm' }];
+  const logs = [
+    { event: 'configuration.updated', fields: { account_count: 2 } },
+    { event: 'warmup.started', fields: { source: 'manual' } },
+    { event: 'warmup.finished', fields: { source: 'schedule:morning' } }
+  ];
+  const status = { account_count: 2, timezone: 'Asia/Shanghai', running: false,
+    schedules: accounts.map(account => ({ provider: account.provider, runs: [{ id: 'scheduled', at: '04:30', time: '2026-11-30T20:30:00Z' }] })),
+    last_results: [{ provider: 'first', source: 'manual' }, { provider: 'second', source: 'schedule:morning' }, { provider: 'legacy' }] };
+  assert(html.includes('id="run-now" type="button">全部预热</button>'));
+  assert(html.indexOf('id="pause-account"') < html.indexOf('id="delete-account"'));
+  for (const pluginMode of [false, true]) {
+    const page = await createPage(pluginMode, { initialAccounts: accounts, addAccount: false, status, logs });
+    const { get } = page;
+    const resultRows = get('last-results').children[0].children[1].children;
+    assert.deepEqual(resultRows.map(row => row.children[2].textContent), ['手动执行', '定时任务', '']);
+    const logRows = get('logs').children[0].children[1].children;
+    assert.deepEqual(logRows.map(row => row.children[1].textContent), ['定时任务', '手动执行', '']);
+    assert(logRows[0].children[5].textContent.includes('schedule:morning'), 'Raw fields were lost');
+    await get('tabs').children.find(button => button.textContent === 'First alias').trigger('click');
+    assert.equal(get('pause-account').textContent, '暂停预热');
+    await get('pause-account').trigger('click');
+    assert.equal(page.config.accounts[0].paused, true);
+    assert.deepEqual(page.config.accounts[0].schedules, accounts[0].schedules, 'Pause changed personal schedules');
+    assert.deepEqual(page.config.schedules, [{ id: 'custom', at: '09:17' }], 'Pause changed global schedules');
+    assert(get('tabs').children.some(button => button.textContent === 'First alias [暂停]'));
+    assert.equal(get('pause-account').textContent, '恢复预热');
+    const groups = get('next-runs').children;
+    assert.equal(groups[0].children[0].textContent, 'First alias');
+    assert.equal(groups[1].textContent, '暂停');
+    assert.equal(groups[0].children[1].textContent, '预热');
+    await groups[0].children[1].trigger('click');
+    assert.equal(page.config.accounts[0].paused, true, 'Manual warmup resumed the provider');
+    await get('run-now').trigger('click');
+    const runs = page.requests.filter(request => request.url.endsWith('/api/run'));
+    assert.deepEqual(runs.map(request => JSON.parse(request.options.body)), [{ provider: 'first' }, {}]);
+    await get('pause-account').trigger('click');
+    assert.equal(page.config.accounts[0].paused, false);
+    assert(!get('tabs').children.some(button => button.textContent.includes('[暂停]')));
+    assert(get('next-runs').children[1].textContent.startsWith('scheduled'), 'Resume did not restore schedule display');
+    page.options.configError = true;
+    await get('pause-account').trigger('click');
+    assert.equal(page.config.accounts[0].paused, false, 'Failed save changed pause state');
+    assert.equal(get('pause-account').textContent, '暂停预热');
+    assert.equal(get('notice').textContent, 'test config save failed');
+    assert(!get('pause-account').disabled);
+  }
+  const single = await createPage(false, { initialAccounts: [{ ...accounts[0], paused: true }], addAccount: false,
+    status: { ...status, account_count: 1, schedules: status.schedules.slice(0, 1) } });
+  assert.equal(single.get('next-runs').children[0].children[1].textContent, '预热', 'Paused single provider lost manual control');
+}
+
 (async () => {
   await scenario(false);
   await scenario(true);
@@ -326,5 +382,6 @@ async function providerWarmupControls() {
   await pickerLifecycle();
   await existingSourcesRemainUnchanged();
   await providerWarmupControls();
+  await pauseAndExecutionSources();
   console.log('Standalone and CPA frontend smoke passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

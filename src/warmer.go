@@ -42,6 +42,7 @@ type logEntry struct {
 // accountNextRuns 单个账号的下一次预热时间列表。
 type accountNextRuns struct {
 	Provider string         `json:"provider"`
+	Paused   bool           `json:"paused"`
 	Runs     []scheduledRun `json:"runs"`
 }
 
@@ -284,7 +285,7 @@ func nextRuns(cfg Config, now time.Time) []accountNextRuns {
 			runs = append(runs, scheduledRun{ID: item.ID, At: item.At, Time: candidate})
 		}
 		sort.Slice(runs, func(i, j int) bool { return runs[i].Time.Before(runs[j].Time) })
-		groups = append(groups, accountNextRuns{Provider: acct.Provider, Runs: runs})
+		groups = append(groups, accountNextRuns{Provider: acct.Provider, Paused: acct.Paused, Runs: runs})
 	}
 	return groups
 }
@@ -328,6 +329,7 @@ func (w *warmer) Run(source string, accounts []Account) ([]warmResult, error) {
 		}
 		finishedAt := time.Now().UTC()
 		result.FinishedAt = &finishedAt
+		result.Source = source
 		results = append(results, result)
 		level := "info"
 		message := "预热请求成功"

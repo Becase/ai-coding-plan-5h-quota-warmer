@@ -16,7 +16,8 @@ const defaults = [
 let config = { timezone: 'Asia/Shanghai', max_log_entries: 200, schedules: [], accounts: [] };
 let latestResults = [];
 const currentStatus = () => ({ running: false, account_count: config.accounts.length, timezone: config.timezone,
-  schedules: config.accounts.map(account => ({ provider: account.provider, runs: [{ id: 'morning', at: '05:30', time: '2026-11-28T21:30:00Z' }] })),
+  schedules: config.accounts.map(account => ({ provider: account.provider, paused: Boolean(account.paused),
+    runs: account.paused ? [] : [{ id: 'morning', at: '05:30', time: '2026-11-28T21:30:00Z' }] })),
   last_results: latestResults });
 
 async function browserChecks() {
@@ -95,14 +96,29 @@ async function browserChecks() {
     const providerSize = parseFloat(getComputedStyle(document.querySelector('.provider-heading')).fontSize);
     const scheduleSize = parseFloat(getComputedStyle(get('next-runs')).fontSize);
     check(titleSize > providerSize && providerSize > scheduleSize, 'Provider font hierarchy is incorrect');
+    check(get('run-now').textContent === '全部预热', 'Global button label was not updated');
+    [...get('tabs').children].find(node => node.textContent === 'CPA alias').click();
+    check(get('pause-account').nextElementSibling === get('delete-account'), 'Pause button is not before delete');
+    get('pause-account').click();
+    await waitFor(() => get('pause-account').textContent === '恢复预热' && get('next-runs').children[1].textContent === '暂停');
+    check([...get('tabs').children].some(node => node.textContent === 'CPA alias [暂停]'), 'Paused tab marker is missing');
+    [...get('tabs').children].find(node => node.textContent === '状态').click();
     buttons()[0].click();
     check(get('run-now').disabled && buttons().every(button => button.disabled), 'Warmup controls remain clickable during a request');
     await waitFor(() => get('notice').textContent === '预热已完成。' && !get('run-now').disabled);
     const rows = [...document.querySelectorAll('#last-results tbody tr')];
     check(rows.length === 2 && rows[0].cells[0].textContent === 'CPA alias', 'Latest results lost provider or alias');
     check(rows[0].cells[1].textContent === '2026-11-28 10:31:15' && rows[1].cells[1].textContent === '2026-11-28 05:30:00', 'Completion dates or configured timezone are incorrect');
+    check(rows[0].cells[2].textContent === '手动执行' && rows[1].cells[2].textContent === '定时任务', 'Result sources are missing');
+    const logSources = [...document.querySelectorAll('#logs tbody tr')].map(row => row.cells[1].textContent);
+    check(logSources.join(',') === '定时任务,手动执行,', 'Log source translation or empty source is incorrect');
+    check(get('next-runs').children[1].textContent === '暂停', 'Manual warmup resumed the paused provider');
     get('run-now').click();
     await waitFor(() => get('notice').textContent === '预热已完成。' && !get('run-now').disabled);
+    [...get('tabs').children].find(node => node.textContent === 'CPA alias [暂停]').click();
+    get('pause-account').click();
+    await waitFor(() => get('pause-account').textContent === '暂停预热' && get('next-runs').children[1].textContent.startsWith('morning'));
+    check(![...get('tabs').children].some(node => node.textContent.includes('[暂停]')), 'Resume did not remove pause marker');
     document.body.dataset.uiTestResult = 'passed';
   } catch (error) {
     document.body.dataset.uiTestResult = 'failed';
@@ -126,20 +142,25 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === '/test/prepare-status') {
       config.accounts = [{ provider: 'cpa-one', alias: 'CPA alias', source: 'cpa', auth_id: 'browser-account', cpa_provider: 'claude', model: 'browser-model' },
         { provider: 'manual-two', model: 'manual-model' }];
-      latestResults = [{ provider: 'manual-two', model: 'manual-model', success: true, finished_at: '2026-11-27T21:30:00Z' }];
+      latestResults = [{ provider: 'manual-two', model: 'manual-model', source: 'schedule:morning', success: true, finished_at: '2026-11-27T21:30:00Z' }];
       payload = {};
     } else if (url.pathname.endsWith('/api/run')) {
       const chunks = []; for await (const chunk of request) chunks.push(chunk);
       const selection = JSON.parse(Buffer.concat(chunks));
       assert(selection.provider === 'cpa-one' || Object.keys(selection).length === 0, 'Wrong provider selector');
-      latestResults = [{ provider: 'cpa-one', model: 'browser-model', success: true, finished_at: '2026-11-28T02:31:15Z' }, latestResults.at(-1)];
+      assert(config.accounts[0].paused, 'Test must warm a paused provider');
+      latestResults = [{ provider: 'cpa-one', model: 'browser-model', source: 'manual', success: true, finished_at: '2026-11-28T02:31:15Z' }, latestResults.at(-1)];
       payload = { results: latestResults.slice(0, selection.provider ? 1 : 2), status: currentStatus() };
     } else if (url.pathname.endsWith('/credentials/models')) {
       assert.equal(url.searchParams.get('name'), 'browser-account');
       payload = { models: [{ id: 'browser-model' }] };
     } else if (url.pathname.endsWith('/api/accounts')) payload = { accounts: [{ id: 'browser-account', provider: 'claude', name: 'Browser account' }] };
     else if (url.pathname.endsWith('/api/status')) payload = currentStatus();
-    else if (url.pathname.endsWith('/api/logs')) payload = { logs: [] };
+    else if (url.pathname.endsWith('/api/logs')) payload = { logs: [
+      { event: 'configuration.updated', fields: { account_count: 2 } },
+      { event: 'warmup.started', fields: { source: 'manual' } },
+      { event: 'warmup.finished', fields: { source: 'schedule:morning' } }
+    ] };
     else if (url.pathname.endsWith('/api/meta')) payload = { default_schedules: defaults };
     else if (url.pathname.endsWith('/api/config')) {
       if (request.method === 'PUT') {
@@ -175,8 +196,9 @@ server.listen(0, '127.0.0.1', () => {
     clearTimeout(timeout); server.close();
     fs.mkdirSync(path.join(root, '.cache'), { recursive: true });
     fs.writeFileSync(path.join(root, '.cache/ui-browser-result.html'), output);
-    if (code === 0 && output.includes('data-ui-test-result="passed"')) console.log('Real browser CPA settings, header/version, Provider warmup controls and dated results passed');
+    if (code === 0 && output.includes('data-ui-test-result="passed"')) console.log('Real browser CPA settings, Provider pause/resume, manual warmup and execution source checks passed');
     else {
+      console.error('Browser exited with code:', code);
       console.error(output.match(/<pre id="browser-test-error">([\s\S]*?)<\/pre>/)?.[1] || errors.slice(-2000) || 'Browser validation did not complete');
       process.exitCode = 1;
     }

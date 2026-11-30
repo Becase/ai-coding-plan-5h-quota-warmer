@@ -82,7 +82,7 @@
     <nav class="tabs" id="tabs"></nav>
 
     <section class="tab-panel" id="panel-status" hidden>
-      <div class="row"><h2 class="grow">当前状态</h2><button id="run-now" type="button">立即预热</button></div>
+      <div class="row"><h2 class="grow">当前状态</h2><button id="run-now" type="button">全部预热</button></div>
       <div id="summary" class="grid muted">加载中…</div>
       <div style="margin-top:16px"><h3>下一次预热</h3><div id="next-runs" class="muted">暂无数据</div></div>
       <div style="margin-top:16px"><h3>最近一次结果</h3><div id="last-results" class="muted">暂无数据</div></div>
@@ -109,7 +109,7 @@
     </section>
 
     <section class="tab-panel" id="panel-account" hidden>
-      <div class="row"><h2 class="grow">Provider 设置</h2><button id="delete-account" type="button" class="danger">删除此 Provider</button></div>
+      <div class="row"><h2 class="grow">Provider 设置</h2><button id="pause-account" type="button" class="secondary">暂停预热</button><button id="delete-account" type="button" class="danger">删除此 Provider</button></div>
       <div class="grid">
         <div class="field"><label for="acct-provider">Provider 标识（唯一）</label><input id="acct-provider" type="text" required placeholder="volcano"></div>
         <div class="field"><label for="acct-alias">别名（可选，标签页显示名称）</label><input id="acct-alias" type="text" placeholder="留空则显示 Provider 标识"></div>
@@ -179,6 +179,7 @@
   let statusRunning = false;
   let statusTimezone = "";
   let providerRunButtons = [];
+  let pausePending = false;
 
   // —— 密钥处理：勾选“记住”存 localStorage（长期）；否则存 sessionStorage（会话级，关标签页即清除）——
   const storedKey = sessionStorage.getItem(storageKey) || localStorage.getItem(storageKey) || "";
@@ -247,7 +248,8 @@
     els.tabs.replaceChildren();
     els.tabs.append(tabButton("status", -1, "状态"), tabButton("settings", -1, "设置"), tabButton("logs", -1, "日志"));
     configuration.accounts.forEach((acct, index) => {
-      els.tabs.append(tabButton("account", index, accountLabel(acct) || ("账号" + (index + 1))));
+      const label = (accountLabel(acct) || ("账号" + (index + 1))) + (acct.paused ? " [暂停]" : "");
+      els.tabs.append(tabButton("account", index, label));
     });
     const add = document.createElement("button");
     add.type = "button"; add.className = "tab add"; add.textContent = "+ 添加 Provider";
@@ -273,6 +275,9 @@
   // —— Provider 面板 ——
   function renderAccountPanel(index) {
     const acct = configuration.accounts[index];
+    const pause = document.querySelector("#pause-account");
+    pause.textContent = acct.paused ? "恢复预热" : "暂停预热";
+    pause.disabled = pausePending;
     els.acctProvider.value = acct.provider || "";
     els.acctAlias.value = acct.alias || "";
     els.acctModel.value = acct.model || "";
@@ -391,6 +396,19 @@
     }
     await putConfig();
   }
+  async function toggleAccountPause() {
+    if (activeTab.type !== "account" || pausePending) return;
+    const candidate = JSON.parse(JSON.stringify(configuration));
+    candidate.accounts[activeTab.index].paused = !candidate.accounts[activeTab.index].paused;
+    pausePending = true;
+    document.querySelector("#pause-account").disabled = true;
+    try {
+      if (await putConfig(candidate)) await loadStatus();
+    } finally {
+      pausePending = false;
+      document.querySelector("#pause-account").disabled = false;
+    }
+  }
   async function deleteAccount() {
     if (activeTab.type !== "account") return;
     if (!pluginMode && configuration.accounts.length <= 1) { showNotice("至少保留一个 Provider。", "error"); return; }
@@ -442,6 +460,11 @@
 
   // —— 状态 / 结果 ——
   function cell(text) { const node = document.createElement("td"); node.textContent = String(text == null ? "" : text); return node; }
+  function sourceLabel(source) {
+    if (source === "manual") return "手动执行";
+    if (typeof source === "string" && source.startsWith("schedule:")) return "定时任务";
+    return source || "";
+  }
   function renderStatus(status) {
     statusRunning = Boolean(status.running);
     statusTimezone = status.timezone || configuration?.timezone || "";
@@ -455,7 +478,7 @@
     else groups.forEach(group => {
       const title = document.createElement("div"); title.className = "provider-heading";
       const strong = document.createElement("strong"); strong.textContent = providerLabel(group.provider); title.append(strong);
-      if (status.account_count > 1) {
+      if (status.account_count > 1 || group.paused) {
         const button = document.createElement("button"); button.type = "button"; button.className = "secondary provider-run";
         button.textContent = "预热"; button.title = "预热";
         button.setAttribute("aria-label", "预热 " + providerLabel(group.provider));
@@ -463,6 +486,10 @@
         providerRunButtons.push(button); title.append(button);
       }
       els.nextRuns.append(title);
+      if (group.paused) {
+        const paused = document.createElement("div"); paused.className = "muted"; paused.textContent = "暂停";
+        els.nextRuns.append(paused); return;
+      }
       if (!group.runs || !group.runs.length) {
         const none = document.createElement("div"); none.className = "muted"; none.textContent = "（无启用的日程，不预热）"; els.nextRuns.append(none);
         return;
@@ -482,13 +509,13 @@
     els.results.replaceChildren();
     if (!results.length) { els.results.textContent = "尚无已完成的预热记录。"; return; }
     const table = document.createElement("table"), head = document.createElement("thead"), header = document.createElement("tr");
-    ["Provider", "时间", "模型", "结果", "HTTP 状态", "耗时(ms)", "错误"].forEach(value => { const node = document.createElement("th"); node.textContent = value; header.append(node); });
+    ["Provider", "时间", "来源", "模型", "结果", "HTTP 状态", "耗时(ms)", "错误"].forEach(value => { const node = document.createElement("th"); node.textContent = value; header.append(node); });
     head.append(header); table.append(head);
     const body = document.createElement("tbody");
     results.forEach(result => {
       const row = document.createElement("tr");
       const outcome = document.createElement("td"); outcome.textContent = result.success ? "成功" : "失败"; outcome.className = result.success ? "ok" : "failed";
-      row.append(cell(providerLabel(result.provider)), cell(formatTime(result.finished_at)), cell(result.model), outcome, cell(result.status_code || "无"), cell(result.latency_ms || "无"), cell(result.error || "无"));
+      row.append(cell(providerLabel(result.provider)), cell(formatTime(result.finished_at)), cell(sourceLabel(result.source)), cell(result.model), outcome, cell(result.status_code || "无"), cell(result.latency_ms || "无"), cell(result.error || "无"));
       body.append(row);
     });
     table.append(body); els.results.append(table);
@@ -513,13 +540,13 @@
     els.logs.replaceChildren();
     if (!shown.length) { els.logs.textContent = filter ? "该 Provider 暂无日志。" : "暂无日志。"; return; }
     const table = document.createElement("table"), head = document.createElement("thead"), header = document.createElement("tr");
-    ["时间", "级别", "事件", "信息", "字段"].forEach(value => { const node = document.createElement("th"); node.textContent = value; header.append(node); });
+    ["时间", "来源", "级别", "事件", "信息", "字段"].forEach(value => { const node = document.createElement("th"); node.textContent = value; header.append(node); });
     head.append(header); table.append(head);
     const body = document.createElement("tbody");
     shown.slice().reverse().forEach(entry => {
       const row = document.createElement("tr");
       const fields = entry.fields || {};
-      row.append(cell(formatTime(entry.time)), cell(entry.level), cell(entry.event), cell(entry.message), cell(Object.keys(fields).length ? JSON.stringify(fields) : ""));
+      row.append(cell(formatTime(entry.time)), cell(sourceLabel(fields.source)), cell(entry.level), cell(entry.event), cell(entry.message), cell(Object.keys(fields).length ? JSON.stringify(fields) : ""));
       body.append(row);
     });
     table.append(body); els.logs.append(table);
@@ -527,10 +554,10 @@
   async function loadLogs() { try { renderLogs((await request("/api/logs")).logs || []); } catch (error) { showNotice(error.message, "error"); } }
 
   // —— 保存 / 加载 ——
-  async function putConfig() {
+  async function putConfig(candidate = configuration) {
     try {
-      const payload = await request("/api/config", { method: "PUT", body: JSON.stringify(configuration) });
-      configuration = payload.config || configuration;
+      const payload = await request("/api/config", { method: "PUT", body: JSON.stringify(candidate) });
+      configuration = payload.config || candidate;
       if (!Array.isArray(configuration.accounts)) configuration.accounts = [];
       renderTabs();
       refreshLogFilter();
@@ -538,7 +565,8 @@
       if (payload.config_persist_error) showNotice("设置已生效，但未保存到文件：" + payload.config_persist_error, "error");
       else showNotice("设置已保存，调度器已重新加载配置。", "success");
       window.setTimeout(loadAll, 800);
-    } catch (error) { showNotice(error.message, "error"); }
+      return true;
+    } catch (error) { showNotice(error.message, "error"); return false; }
   }
   async function loadAll() {
     try {
@@ -577,6 +605,7 @@
   document.querySelector("#save-settings").addEventListener("click", saveSettings);
   document.querySelector("#save-account").addEventListener("click", saveAccount);
   document.querySelector("#delete-account").addEventListener("click", deleteAccount);
+  document.querySelector("#pause-account").addEventListener("click", toggleAccountPause);
   document.querySelector("#load-logs").addEventListener("click", loadLogs);
   els.logFilter.addEventListener("change", () => renderLogs(lastLogs));
   document.querySelector("#add-schedule").addEventListener("click", () => {

@@ -20,9 +20,10 @@ CPA 插件页面使用 CPA 本身的管理密钥；独立部署使用自己的 `
 
 - **每天固定时间预热**：`schedules` 配置多行 `HH:MM`，按 IANA 时区每天执行一次，默认时间为 05:30 / 10:31 / 15:32 / 20:33。启动时不执行预热，只等待下一次计划时间。支持**全局兜底日程 + 每账号专属日程**：账号未设置专属日程时使用全局日程，设置后仅按专属日程预热；管理页可恢复默认日程后保存。
 - **多账号**：`accounts` 列表配置任意多个订阅账号，每个 Provider 在管理页一个独立标签；可用**别名**自定义标签显示名。
+- **暂停定时预热**：Provider 标签页可暂停/恢复预热，暂停后标签追加 `[暂停]`，保留原日程。状态页仍保留该 Provider 与手动预热入口；“全部预热”也会执行暂停的 Provider。
 - **密钥支持环境变量**：`QUOTA_WARMER_API_KEY_<PROVIDER>`（provider 转大写、非字母数字替换为下划线，如 `mock-claude` → `QUOTA_WARMER_API_KEY_MOCK_CLAUDE`），启动时优先于配置文件中的 `api_key`。
 - **直接请求任意端点**：填写完整 endpoint URL，`api_format` 选择请求格式（`openai` 或 `anthropic`），界面提供火山常用端点一键填入。
-- **Web 管理页面**：中文界面，输入管理密钥后可查看状态、立即预热、编辑日程与设置、按 Provider 筛选运行日志。
+- **Web 管理页面**：中文界面，输入管理密钥后可查看状态、全部预热、编辑日程与设置、按 Provider 筛选运行日志。
 - **可扩展**：预热请求构造抽象为 `RequestBuilder` 接口（[provider.go](provider.go)），未来支持其他 coding plan 只需注册新的 builder。
 - **资源占用小**：单静态二进制（内嵌页面），Docker 镜像约 15–20MB，运行内存 ~15MB，适合 VPS。
 
@@ -239,6 +240,7 @@ GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o .
 | `accounts[]`            | 必填至少 1 个       | 账号列表，预热时依次请求所有账号。每项字段见下（api_key 可由环境变量替代，见下方专节）                                                                                                                                                                                             |
 | `accounts[].provider`   | 必填                | Provider 标识（唯一、可任意取值），同时用于环境变量名 `QUOTA_WARMER_API_KEY_<PROVIDER>`                                                                                                                                                                                            |
 | `accounts[].alias`      | 空                  | 别名（可选）。设置后管理页标签页显示别名，否则显示 provider 标识                                                                                                                                                                                                                   |
+| `accounts[].paused`     | `false`             | 暂停该 Provider 的定时预热，保留日程配置；仍支持单独手动预热和全部预热 |
 | `accounts[].api_url`    | 必填                | API 地址：填 Base URL 或完整端点均可。openai 格式自动补全 `/chat/completions`，anthropic 格式自动补全 `/v1/messages`。火山 Coding Plan：`https://ark.cn-beijing.volces.com/api/coding/v3`（OpenAI 兼容）或 `https://ark.cn-beijing.volces.com/api/coding`（Claude/Anthropic 兼容） |
 | `accounts[].api_format` | `"openai"`          | `openai`：`Authorization: Bearer` + `{model,messages,stream:false}`；`anthropic`：`x-api-key` + `anthropic-version` + `{model,max_tokens,messages}`                                                                                                                                |
 | `accounts[].api_key`    | 必填\*              | API 密钥，只出现在请求头，日志与状态文件不落盘。可改用环境变量 `QUOTA_WARMER_API_KEY_<PROVIDER>` 注入（启动时优先于本字段；两者都提供时环境变量生效，因此用环境变量注入时本字段可省略）                                                                                            |
@@ -274,10 +276,10 @@ GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o .
 
 - **管理密钥**：默认保存在会话级存储（刷新页面保留，关闭标签页清除）；勾选"记住密钥"后存 localStorage 长期保留（公用设备勿勾）。未输入密钥时下方内容全部隐藏。页面本身不携带任何密钥数据。
 - **标签页**：状态 / 设置 / 日志为固定标签（打开页面默认显示**状态**）；**每个 Provider 一个独立标签**（有别名显示别名，否则显示 provider 标识），可添加、删除、重命名（改名后保存即更新标签名）。
-- **状态标签**：运行状态、Provider 数量、下次预热时间表（按 Provider 分组显示各自生效的日程）、最近一次结果（Provider/模型/HTTP 状态/耗时/错误）、"立即预热"按钮（运行中重复点击返回 409）。
+- **状态标签**：运行状态、Provider 数量、下次预热时间表（暂停的 Provider 仅显示“暂停”并保留手动预热）、最近一次结果（Provider/时间/来源/模型/HTTP 状态/耗时/错误）、“全部预热”按钮（包含暂停的 Provider，运行中重复点击返回 409）。
 - **设置标签**：时区、日志上限、全局兜底日程增删改。
-- **日志标签**：运行日志列表，可按 Provider 筛选。
-- **Provider 标签**：Provider 标识、别名、API 地址（含火山端点预设按钮）、请求格式、模型、API 密钥（**write-only**：留空表示沿用当前密钥）、预热消息、该账号专属日程。
+- **日志标签**：运行日志列表，可按 Provider 筛选；来源显示“手动执行”或“定时任务”，缺少来源时留空，原始字段仍保留。
+- **Provider 标签**：Provider 标识、别名、API 地址（含火山端点预设按钮）、请求格式、模型、API 密钥（**write-only**：留空表示沿用当前密钥）、预热消息、该账号专属日程；“暂停预热/恢复预热”位于“删除此 Provider”之前。
 - **保存设置**即时生效：调度器热重载，且写回挂载的 `config.yaml`，容器重启后配置不丢。
 
 ## 管理 API
@@ -331,7 +333,7 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", 8000), H).serve_forever()
 ```
 
-把测试配置的 `api_url` 指向 `http://127.0.0.1:8000/v1/chat/completions`，启动服务后在管理页面点"立即预热"，应看到成功结果与耗时；`data/state.json` 中不应出现任何密钥内容。
+把测试配置的 `api_url` 指向 `http://127.0.0.1:8000/v1/chat/completions`，启动服务后在管理页面点“全部预热”，应看到成功结果与耗时；`data/state.json` 中不应出现任何密钥内容。
 
 ## 目录结构
 

@@ -35,6 +35,7 @@ type Account struct {
 	CPAProvider string     `yaml:"cpa_provider,omitempty" json:"cpa_provider,omitempty"`
 	Provider    string     `yaml:"provider"          json:"provider"`
 	Alias       string     `yaml:"alias,omitempty"   json:"alias,omitempty"`
+	Paused      bool       `yaml:"paused,omitempty"  json:"paused,omitempty"`
 	APIURL      string     `yaml:"api_url"           json:"api_url"`
 	APIFormat   string     `yaml:"api_format"        json:"api_format"`
 	APIKey      string     `yaml:"api_key"           json:"api_key"`
@@ -113,8 +114,11 @@ func scheduleEnabled(item Schedule) bool {
 	return item.Enabled == nil || *item.Enabled
 }
 
-// effectiveSchedules 返回账号实际生效的日程：账号自带日程时覆盖全局，否则回退全局兜底。
+// effectiveSchedules 暂停时不调度，否则账号自带日程优先，再回退全局兜底。
 func effectiveSchedules(cfg Config, acct Account) []Schedule {
+	if acct.Paused {
+		return nil
+	}
 	if len(acct.Schedules) > 0 {
 		return acct.Schedules
 	}
