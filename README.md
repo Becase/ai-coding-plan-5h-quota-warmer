@@ -36,7 +36,9 @@ CPA 插件页面使用 CPA 本身的管理密钥；独立部署使用自己的 `
 ```bash
 docker pull ghcr.io/becase/coding-plan-5h-quota-warmer:latest
 cp .env.example .env                  # 编辑 QUOTA_WARMER_MANAGEMENT_KEY 为强随机串
-$EDITOR config.yaml                   # 填入 api_url 与 model（api_key 也可由环境变量注入）
+mkdir -p config
+cp -n config.yaml config/config.yaml  # 仅首次复制，保留已有运行配置
+$EDITOR config/config.yaml            # 填入 api_url 与 model（api_key 也可由环境变量注入）
 docker compose up -d                  # 拉取镜像运行（本地构建则用 -f docker-compose-build.yml，见下）
 ```
 
@@ -94,7 +96,9 @@ cp .env.example .env
 $EDITOR .env
 
 # 2. 准备配置（至少填好 api_url 与 model；api_key 可留待环境变量注入）
-$EDITOR config.yaml
+mkdir -p config
+cp -n config.yaml config/config.yaml
+$EDITOR config/config.yaml
 
 # 3. 拉取镜像并启动
 docker compose up -d
@@ -120,9 +124,40 @@ docker compose -f docker-compose-build.yml down            # 停止
 
 两份 compose 文件的挂载与环境变量完全一致：
 
-- `./config.yaml:/app/config.yaml`（**可写**挂载）：管理页面保存设置会写回宿主机此文件
+- `./config:/app/config`（**可写目录**挂载）：管理页面保存设置会写回 `./config/config.yaml`；容器启动参数为 `-config /app/config/config.yaml`
 - `./data:/app/data`：运行状态持久化（上次执行时间、结果、日志），容器重建不丢
 - `.env` 通过 `env_file` 进入容器：`QUOTA_WARMER_MANAGEMENT_KEY` 与各账号 `QUOTA_WARMER_API_KEY_*`
+
+### 从旧版单文件挂载升级
+
+将现有配置复制进目录，保留旧文件作为备份；已有 `config/config.yaml` 时不会覆盖：
+
+```bash
+mkdir -p config
+cp -n config.yaml config/config.yaml
+```
+
+将 Compose 中的配置挂载由 `./config.yaml:/app/config.yaml` 改为 `./config:/app/config`，再使用包含本修复的镜像重建容器。新镜像已默认使用 `-config /app/config/config.yaml`，Compose 无需再写 `command`：
+
+```bash
+docker compose pull
+docker compose up -d --force-recreate
+# 本地源码构建则使用：
+# docker compose -f docker-compose-build.yml up -d --build --force-recreate
+```
+
+自定义了 `command` 的部署需同步使用 `-config /app/config/config.yaml`。之后编辑的运行配置是 `config/config.yaml`，原根目录的 `config.yaml` 不再是 Docker 的运行配置。
+
+配置保存需要在同一目录创建临时文件，再原子替换目标文件；单文件 bind mount 即使可写，也不能替换挂载点。挂载整个目录可以同时解决临时文件写入和原子替换问题。启动初始化会把两个挂载目录的属主设为 UID 10001，宿主机编辑时需具备相应权限。
+
+如果先在旧镜像上应用目录挂载方案，需要显式设置 `command: ["-config", "/app/config/config.yaml"]`，手动初始化配置目录权限后重建容器。新版镜像可以省略这行，并自动完成权限初始化：
+
+```bash
+sudo chown 10001:10001 config config/config.yaml
+sudo chmod u+rwx config
+sudo chmod u+rw config/config.yaml
+docker compose up -d --force-recreate
+```
 
 ### 方式二：手动 docker build / docker run
 
@@ -134,7 +169,7 @@ docker build -t coding-plan-5h-quota-warmer:latest .
 # 运行（不依赖 compose）
 docker run -d --name quota-warmer \
   -p 1688:1688 \
-  -v "$PWD/config.yaml:/app/config.yaml" \
+  -v "$PWD/config:/app/config" \
   -v "$PWD/data:/app/data" \
   -e QUOTA_WARMER_MANAGEMENT_KEY=强随机串 \
   coding-plan-5h-quota-warmer:latest
@@ -149,7 +184,7 @@ docker run -d --name quota-warmer \
 #   QUOTA_WARMER_API_KEY_VOLCENGINE=ark-xxxx
 docker run -d --name quota-warmer \
   -p 1688:1688 \
-  -v "$PWD/config.yaml:/app/config.yaml" \
+  -v "$PWD/config:/app/config" \
   -v "$PWD/data:/app/data" \
   --env-file .env \
   coding-plan-5h-quota-warmer:latest
@@ -157,7 +192,7 @@ docker run -d --name quota-warmer \
 # 方式 B：-e 逐个传入（账号少时）
 docker run -d --name quota-warmer \
   -p 1688:1688 \
-  -v "$PWD/config.yaml:/app/config.yaml" \
+  -v "$PWD/config:/app/config" \
   -v "$PWD/data:/app/data" \
   -e QUOTA_WARMER_MANAGEMENT_KEY=强随机串 \
   -e QUOTA_WARMER_API_KEY_VOLCENGINE=ark-xxxx \
@@ -189,7 +224,7 @@ docker build -t coding-plan-5h-quota-warmer:latest . && docker rm -f quota-warme
 
 - 多阶段构建：`golang:1.23-alpine`（编译，`CGO_ENABLED=0` 静态链接）→ `alpine:3.20`（运行）
 - 最终镜像约 15–20MB，包含 ca-certificates 与 tzdata
-- 容器启动时先初始化 `/app/data` 挂载目录及其中普通文件、目录的属主和必要权限，再以 `warmer`（UID 10001）运行服务，`EXPOSE 1688`。保留已有状态，不跟随符号链接，不修改配置文件挂载；显式指定非 root `user` 时跳过初始化，挂载目录需自行保证可写。
+- 容器启动时先初始化 `/app/data` 和 `/app/config` 两个挂载目录及其中普通文件、目录的属主和必要权限，再以 `warmer`（UID 10001）运行服务，`EXPOSE 1688`。保留已有配置和状态，不跟随符号链接；显式指定非 root `user` 时跳过初始化，两个挂载目录需自行保证可写。
 - HEALTHCHECK 每 30s 探测 `/healthz`
 
 ## 本地构建运行
@@ -282,7 +317,7 @@ GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o .
 - **设置标签**：时区、日志上限、全局兜底日程增删改。
 - **日志标签**：运行日志列表，可按 Provider 筛选；来源显示“手动执行”或“定时任务”，缺少来源时留空，原始字段仍保留。
 - **Provider 标签**：Provider 标识、别名、API 地址（含火山端点预设按钮）、请求格式、模型、API 密钥（**write-only**：留空表示沿用当前密钥）、预热消息、该账号专属日程；“暂停预热/恢复预热”位于“删除此 Provider”之前。
-- **保存设置**即时生效：调度器热重载，且写回挂载的 `config.yaml`，容器重启后配置不丢。
+- **保存设置**即时生效：调度器热重载，Docker 部署写回 `./config/config.yaml`，容器重启后配置不丢。
 
 ## 管理 API
 
@@ -349,6 +384,7 @@ HTTPServer(("127.0.0.1", 8000), H).serve_forever()
 ├── docker-compose-build.yml # 备用：本地从 src/ 源码构建镜像并运行
 ├── .dockerignore            # 构建上下文仅保留构建定义、入口脚本与 src/
 ├── docker-entrypoint.sh     # 初始化数据挂载权限后，以 UID 10001 启动服务
-├── config.yaml              # 运行配置（容器内挂载到 /app/config.yaml，可写）
+├── config.yaml              # 初始配置模板，也可供独立二进制使用
+├── config/config.yaml       # Docker 运行配置，整个 config/ 挂载到 /app/config（不提交）
 └── .env(.example)           # 管理密钥与账号密钥环境变量
 ```

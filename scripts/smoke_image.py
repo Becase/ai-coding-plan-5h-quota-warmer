@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import urllib.request
 
 
 def docker(*arguments, check=True):
@@ -24,9 +25,22 @@ def wait_healthy(name):
         time.sleep(0.25)
 
 
-def api(name, endpoint, *arguments):
-    return json.loads(docker("exec", name, "wget", "-qO-", "--header=Authorization: Bearer image-smoke-management-key",
-                             *arguments, "http://127.0.0.1:1688/api/" + endpoint).stdout)
+def api(name, endpoint, payload=None, method="GET"):
+    port = docker("port", name, "1688/tcp").stdout.strip().rsplit(":", 1)[1]
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request("http://127.0.0.1:" + port + "/api/" + endpoint, data=body, method=method,
+                                     headers={"Authorization": "Bearer image-smoke-management-key", "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=10) as response:
+        return json.load(response)
+
+
+def set_paused(name, paused):
+    config = api(name, "config")
+    config["accounts"][0]["paused"] = paused
+    result = api(name, "config", config, method="PUT")
+    assert not result.get("config_persist_error"), result
+    assert bool(result["config"]["accounts"][0].get("paused")) == paused
 
 
 def verify_process_user(name):
@@ -39,7 +53,9 @@ def verify_process_user(name):
 def verify(image, platform):
     name = "quota-warmer-smoke-" + uuid.uuid4().hex
     with tempfile.TemporaryDirectory(prefix="quota-warmer-image-") as directory:
-        config = Path(directory, "config.yaml")
+        config_dir = Path(directory, "config")
+        config_dir.mkdir()
+        config = config_dir / "config.yaml"
         config.write_text('''timezone: Asia/Shanghai
 state_file: data/state.json
 schedules: []
@@ -61,13 +77,16 @@ accounts:
             ], "logs": []
         }), encoding="utf-8")
         data_mount = f"type=bind,source={data.resolve()},target=/app/data"
-        common = ["--platform", platform, "--mount", f"type=bind,source={config.resolve()},target=/app/config.yaml,readonly",
+        config_mount = f"type=bind,source={config_dir.resolve()},target=/app/config"
+        common = ["--platform", platform, "--publish", "127.0.0.1::1688", "--mount", config_mount,
                   "--mount", data_mount, "--env", "QUOTA_WARMER_MANAGEMENT_KEY=image-smoke-management-key"]
         try:
             # Reproduce a bind directory created by root, with existing private state.
-            docker("run", "--rm", "--platform", platform, "--user", "0", "--entrypoint", "sh", "--mount", data_mount, image,
+            docker("run", "--rm", "--platform", platform, "--user", "0", "--entrypoint", "sh", "--mount", data_mount, "--mount", config_mount, image,
                    "-ec", "mkdir -p /app/data/nested; printf keep > /app/data/nested/keep; ln -s /etc/passwd /app/data/escape; "
-                   "chown -R 0:0 /app/data; find /app/data -type d -exec chmod 700 {} +; find /app/data -type f -exec chmod 600 {} +")
+                   "printf keep-config > /app/config/keep; ln -s /etc/passwd /app/config/escape; "
+                   "chown -R 0:0 /app/data /app/config; "
+                   "find /app/data /app/config -type d -exec chmod 700 {} +; find /app/data /app/config -type f -exec chmod 600 {} +")
             docker("run", "--detach", "--name", name, *common, image)
             wait_healthy(name)
             meta = json.loads(docker("exec", name, "wget", "-qO-", "http://127.0.0.1:1688/api/meta").stdout)
@@ -78,27 +97,39 @@ accounts:
             assert status["last_results"][0]["finished_at"] == legacy_time
             verify_process_user(name)
             assert docker("exec", name, "cat", "/app/data/nested/keep").stdout == "keep"
+            assert docker("exec", name, "cat", "/app/config/keep").stdout == "keep-config"
             assert docker("exec", name, "stat", "-c", "%u", "/etc/passwd").stdout.strip() == "0", "Initialization followed a symlink"
             docker("exec", name, "test", "-s", "/app/data/state.json")
-            result = api(name, "run", "--post-data={}")
+            set_paused(name, True)
+            assert "paused: true" in docker("exec", name, "cat", "/app/config/config.yaml").stdout
+            assert docker("exec", name, "stat", "-c", "%a", "/app/config/config.yaml").stdout.strip() == "600"
+            result = api(name, "run", {}, method="POST")
             assert not result["status"].get("state_error"), result
             finished_at = result["results"][0]["finished_at"]
             docker("restart", name)
             wait_healthy(name)
             status = api(name, "status")
             assert not status.get("state_error") and status["last_results"][0]["finished_at"] == finished_at, status
+            assert status["config"]["accounts"][0]["paused"], "Restart lost paused configuration"
+            assert api(name, "config")["accounts"][0]["api_key"], "Configuration save lost API key"
             verify_process_user(name)
+            set_paused(name, False)
             docker("stop", name)
             # Explicit non-root users bypass bootstrap and still receive CLI arguments.
             docker("run", "--detach", "--name", name + "-nonroot", "--user", "10001:10001", *common,
-                   image, "-config", "/app/config.yaml")
+                   image, "-config", "/app/config/config.yaml")
             wait_healthy(name + "-nonroot")
             verify_process_user(name + "-nonroot")
             assert not api(name + "-nonroot", "status").get("state_error")
+            assert not api(name + "-nonroot", "config")["accounts"][0].get("paused"), "Recreated container lost resumed configuration"
+            set_paused(name + "-nonroot", True)
+            set_paused(name + "-nonroot", False)
             docker("stop", name + "-nonroot")
             denied = docker("run", "--rm", "--platform", platform, "--mount", data_mount + ",readonly", image, check=False)
             assert denied.returncode != 0 and "Cannot initialize /app/data permissions" in denied.stderr, denied
-            print(f"Image bind permissions, non-root process, symlink safety, state retention/restart and read-only failure checks passed: {platform}")
+            denied = docker("run", "--rm", "--platform", platform, "--mount", config_mount + ",readonly", image, check=False)
+            assert denied.returncode != 0 and "Cannot initialize /app/config permissions" in denied.stderr, denied
+            print(f"Image directory permissions, pause/resume persistence, non-root saves, symlink safety and read-only failure checks passed: {platform}")
         except Exception:
             logs = docker("logs", name, check=False)
             print(logs.stdout + logs.stderr)
@@ -107,8 +138,8 @@ accounts:
             docker("rm", "--force", name, check=False)
             docker("rm", "--force", name + "-nonroot", check=False)
             # The fixture is owned by UID 10001; let the host remove its temporary tree.
-            docker("run", "--rm", "--platform", platform, "--user", "0", "--entrypoint", "sh", "--mount", data_mount, image,
-                   "-ec", "find /app/data -type d -exec chmod a+rwx {} +; find /app/data -type f -exec chmod a+rw {} +", check=False)
+            docker("run", "--rm", "--platform", platform, "--user", "0", "--entrypoint", "sh", "--mount", data_mount, "--mount", config_mount, image,
+                   "-ec", "find /app/data /app/config -type d -exec chmod a+rwx {} +; find /app/data /app/config -type f -exec chmod a+rw {} +", check=False)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 data/
+/config/
 .env
 *.tmp
 .cache/

@@ -1,19 +1,22 @@
 #!/bin/sh
 set -eu
 
-initialize_data() {
-  # Never traverse symlinks or change the separately mounted configuration.
-  [ ! -L /app/data ] &&
-    mkdir -p /app/data &&
-    find /app/data -type d -exec chown warmer:warmer {} + -exec chmod u+rwx {} + &&
-    find /app/data -type f -exec chown warmer:warmer {} + -exec chmod u+rw {} +
+initialize_directory() {
+  # Never traverse symlinks; only initialize the two dedicated writable mounts.
+  warmer_directory="$1"
+  [ ! -L "$warmer_directory" ] &&
+    mkdir -p "$warmer_directory" &&
+    find "$warmer_directory" -type d -exec chown warmer:warmer {} + -exec chmod u+rwx {} + &&
+    find "$warmer_directory" -type f -exec chown warmer:warmer {} + -exec chmod u+rw {} +
 }
 
 if [ "$(id -u)" = "0" ]; then
-  if ! initialize_data; then
-    echo "Cannot initialize /app/data permissions for UID 10001. Check that the data mount is writable and permits ownership changes." >&2
-    exit 1
-  fi
+  for warmer_directory in /app/data /app/config; do
+    if ! initialize_directory "$warmer_directory"; then
+      echo "Cannot initialize $warmer_directory permissions for UID 10001. Check that the directory mount is writable and permits ownership changes." >&2
+      exit 1
+    fi
+  done
   exec su-exec warmer:warmer coding-plan-5h-quota-warmer "$@"
 fi
 
