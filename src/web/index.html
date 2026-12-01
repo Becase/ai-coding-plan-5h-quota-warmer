@@ -293,8 +293,10 @@
     const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = "请选择 CPA 账号"; select.append(placeholder);
     cpaAccounts.forEach(account => {
       const option = document.createElement("option"); option.value = JSON.stringify([account.id, account.provider]);
-      option.textContent = account.provider + " · " + account.name + (account.disabled || account.unavailable ? "（不可用）" : "");
-      option.disabled = account.disabled || account.unavailable; select.append(option);
+      const disabled = account.disabled || account.status === "disabled";
+      const state = disabled ? "（已停用）" : (account.unavailable || account.status === "error" ? "（状态异常，由 CPA 判断）" : "");
+      option.textContent = account.provider + " · " + account.name + state;
+      option.disabled = disabled; select.append(option);
     });
     if (acct.auth_id) {
       const value = JSON.stringify([acct.auth_id, acct.cpa_provider]);

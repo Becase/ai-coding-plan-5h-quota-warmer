@@ -17,6 +17,7 @@ type fakeCPAHost struct {
 	accounts []cpaAccount
 	calls    []cpaModelRequest
 	err      error
+	modelErr error
 	entered  chan struct{}
 	release  chan struct{}
 }
@@ -39,6 +40,9 @@ func (h *fakeCPAHost) Call(method string, request interface{}, result interface{
 		return errors.New("unexpected callback")
 	}
 	err := h.err
+	if method == "host.model.execute" && h.modelErr != nil {
+		err = h.modelErr
+	}
 	h.mu.Unlock()
 	if err != nil {
 		return err
@@ -110,21 +114,48 @@ func TestCPAConfigurationRequiresBindingAndModel(t *testing.T) {
 	}
 }
 
-func TestCPAUnavailableDoesNotExecuteOrFallback(t *testing.T) {
+func TestCPARejectsMissingMismatchedOrDisabledWithoutFallback(t *testing.T) {
 	acct := cpaTarget("codex")
-	for _, account := range []cpaAccount{
-		{ID: "other", Provider: "codex"},
-		{ID: acct.AuthID, Provider: "antigravity"},
-		{ID: acct.AuthID, Provider: "codex", Disabled: true},
-		{ID: acct.AuthID, Provider: "codex", Unavailable: true},
+	for _, test := range []struct {
+		account cpaAccount
+		message string
+	}{
+		{cpaAccount{ID: "other", Provider: "codex"}, "账号已不存在"},
+		{cpaAccount{ID: acct.AuthID, Provider: "antigravity"}, "账号类型不匹配"},
+		{cpaAccount{ID: acct.AuthID, Provider: "codex", Disabled: true}, "账号已停用"},
+		{cpaAccount{ID: acct.AuthID, Provider: "codex", Status: " Disabled "}, "账号已停用"},
+		{cpaAccount{ID: acct.AuthID, Provider: "codex", Disabled: true, Unavailable: true, Status: "error"}, "账号已停用"},
 	} {
-		host := &fakeCPAHost{accounts: []cpaAccount{account}}
-		if result := executeCPAWarm(host, acct); result.Success || len(host.calls) != 0 {
-			t.Fatalf("unavailable account dispatched: %+v %+v", result, host.calls)
+		host := &fakeCPAHost{accounts: []cpaAccount{test.account}}
+		if result := executeCPAWarm(host, acct); result.Success || len(host.calls) != 0 || !strings.Contains(result.Error, test.message) {
+			t.Fatalf("invalid binding dispatched or misdiagnosed: %+v %+v", result, host.calls)
 		}
 	}
 	if result := executeCPAWarm(nil, acct); result.Success {
 		t.Fatal("missing CPA host must fail")
+	}
+}
+
+func TestCPATransientStateIsEvaluatedByHost(t *testing.T) {
+	acct := cpaTarget("codex")
+	for _, account := range []cpaAccount{
+		{ID: acct.AuthID, Provider: "codex", Unavailable: true},
+		{ID: acct.AuthID, Provider: "codex", Status: "error"},
+		{ID: acct.AuthID, Provider: "codex", Unavailable: true, Status: " ERROR "},
+	} {
+		for _, reject := range []bool{false, true} {
+			host := &fakeCPAHost{accounts: []cpaAccount{account, {ID: "other-healthy-account", Provider: "codex"}}}
+			if reject {
+				host.modelErr = errors.New("access_token=private-host-token")
+			}
+			result := executeCPAWarm(host, acct)
+			if len(host.calls) != 1 || host.calls[0].AuthID != acct.AuthID || host.calls[0].ForcedProvider != acct.CPAProvider {
+				t.Fatalf("transient state blocked submission or changed binding: %+v %+v", result, host.calls)
+			}
+			if result.Success == reject || strings.Contains(result.Error, "private-host-token") {
+				t.Fatalf("host decision was ignored or error leaked: %+v", result)
+			}
+		}
 	}
 }
 

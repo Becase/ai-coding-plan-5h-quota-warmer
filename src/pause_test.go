@@ -74,16 +74,39 @@ func TestProviderPausePersistsAndManualWarmupRemainsAvailable(t *testing.T) {
 	if len(status.Schedules) != 1 || !status.Schedules[0].Paused || len(status.Schedules[0].Runs) != 0 {
 		t.Fatal("paused provider disappeared from status or exposed its schedule")
 	}
-	for _, body := range []string{"{}", `{"provider":"` + acct.Provider + `"}`} {
-		response = reloaded.handle(managementRequest{Method: "POST", Path: prefix + "run", Body: []byte(body)})
-		var run struct {
-			Results []warmResult `json:"results"`
+	// Cover both a healthy account and an aggregate error left by an old request.
+	for _, transient := range []bool{false, true} {
+		host.mu.Lock()
+		host.accounts[0].Unavailable = transient
+		host.accounts[0].Status = "active"
+		if transient {
+			host.accounts[0].Status = "error"
 		}
-		if err := json.Unmarshal(response.Body, &run); err != nil || response.StatusCode != 200 || len(run.Results) != 1 || !run.Results[0].Success || run.Results[0].Source != "manual" {
-			t.Fatalf("pause blocked manual warmup: %s", response.Body)
+		host.mu.Unlock()
+		for _, paused := range []bool{true, false} {
+			current = reloaded.server.warmer.currentConfig()
+			current.Accounts[0].Paused = paused
+			raw, _ = json.Marshal(current)
+			response = reloaded.handle(managementRequest{Method: "PUT", Path: prefix + "config", Body: raw})
+			if response.StatusCode != 200 {
+				t.Fatalf("pause/resume save failed: %s", response.Body)
+			}
+			for _, body := range []string{"{}", `{"provider":"` + acct.Provider + `"}`} {
+				response = reloaded.handle(managementRequest{Method: "POST", Path: prefix + "run", Body: []byte(body)})
+				var run struct {
+					Results []warmResult `json:"results"`
+				}
+				if err := json.Unmarshal(response.Body, &run); err != nil || response.StatusCode != 200 || len(run.Results) != 1 || !run.Results[0].Success || run.Results[0].Source != "manual" {
+					t.Fatalf("pause/resume blocked manual warmup: %s", response.Body)
+				}
+			}
+			account := reloaded.server.warmer.currentConfig().Accounts[0]
+			if account.Paused != paused || account.AuthID != acct.AuthID || account.CPAProvider != acct.CPAProvider {
+				t.Fatal("pause/resume or manual warmup changed the account binding/state")
+			}
 		}
 	}
-	if len(host.calls) != 2 || !reloaded.server.warmer.currentConfig().Accounts[0].Paused {
-		t.Fatal("manual warmup resumed the provider or executed the wrong number of requests")
+	if len(host.calls) != 8 {
+		t.Fatal("manual warmup executed the wrong number of requests")
 	}
 }

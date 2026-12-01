@@ -42,6 +42,8 @@ func listCPAAccounts(host cpaHost) ([]cpaAccount, error) {
 			acct.Provider = acct.Type
 		}
 		acct.Provider = strings.ToLower(strings.TrimSpace(acct.Provider))
+		acct.Status = strings.ToLower(strings.TrimSpace(acct.Status))
+		acct.Disabled = acct.Disabled || acct.Status == "disabled"
 		if strings.TrimSpace(acct.ID) == "" || acct.Provider == "" {
 			continue
 		}
@@ -77,17 +79,33 @@ func executeCPAWarm(host cpaHost, acct Account) warmResult {
 		result.Error = "无法读取 CPA 账号；未发送预热请求"
 		return result
 	}
-	found := false
-	for _, candidate := range accounts {
-		if candidate.ID == acct.AuthID && candidate.Provider == acct.CPAProvider {
-			found = !candidate.Disabled && !candidate.Unavailable && candidate.Status != "disabled" && candidate.Status != "error"
+	var bound *cpaAccount
+	idFound := false
+	for index := range accounts {
+		candidate := &accounts[index]
+		if candidate.ID != acct.AuthID {
+			continue
+		}
+		idFound = true
+		if candidate.Provider == acct.CPAProvider {
+			bound = candidate
 			break
 		}
 	}
-	if !found {
-		result.Error = "绑定的 CPA 账号缺失、停用或不可用；未发送预热请求"
+	if bound == nil {
+		if idFound {
+			result.Error = "绑定的 CPA 账号类型不匹配；请重新选择 CPA 账号并保存，未发送预热请求"
+		} else {
+			result.Error = "绑定的 CPA 账号已不存在；请重新选择 CPA 账号并保存，未发送预热请求"
+		}
 		return result
 	}
+	if bound.Disabled {
+		result.Error = "绑定的 CPA 账号已停用；请先在 CPA 中启用账号，未发送预热请求"
+		return result
+	}
+	// Unavailable and status=error may describe an old or per-model failure.
+	// CPA owns live cooldown/credential checks; keep the exact binding and let it decide.
 
 	body, _ := json.Marshal(map[string]interface{}{
 		"model": acct.Model, "stream": false,

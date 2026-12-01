@@ -51,6 +51,8 @@ async function browserChecks() {
     check(!get('acct-model').disabled && get('acct-model').required, 'Model text input is not editable and required');
     for (const id of ['url-field', 'format-field', 'key-field']) check(!visible(id), 'Manual field visible in CPA mode: ' + id);
     check(get('toggle-cpa-models').disabled, 'Picker must wait for account selection');
+    check(![...get('acct-cpa-account').options].find(option => option.textContent.includes('Browser account')).disabled,
+      'Transient CPA state disabled account selection');
     get('acct-cpa-account').value = JSON.stringify(['browser-account', 'claude']);
     get('acct-cpa-account').dispatchEvent(new Event('change'));
     get('acct-model').value = 'browser-manual-alias';
@@ -154,7 +156,7 @@ const server = http.createServer(async (request, response) => {
     } else if (url.pathname.endsWith('/credentials/models')) {
       assert.equal(url.searchParams.get('name'), 'browser-account');
       payload = { models: [{ id: 'browser-model' }] };
-    } else if (url.pathname.endsWith('/api/accounts')) payload = { accounts: [{ id: 'browser-account', provider: 'claude', name: 'Browser account' }] };
+    } else if (url.pathname.endsWith('/api/accounts')) payload = { accounts: [{ id: 'browser-account', provider: 'claude', name: 'Browser account', unavailable: true, status: 'error' }] };
     else if (url.pathname.endsWith('/api/status')) payload = currentStatus();
     else if (url.pathname.endsWith('/api/logs')) payload = { logs: [
       { event: 'configuration.updated', fields: { account_count: 2 } },

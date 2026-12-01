@@ -40,7 +40,8 @@ def main(library):
         try:
             request = json.loads(c.string_at(body, size))
             if method == b"host.auth.list":
-                result = {"files": [{"id": "native-account", "provider": "codex", "name": "Native smoke"}]}
+                result = {"files": [{"id": "native-account", "provider": "codex", "name": "Native smoke",
+                                     "unavailable": True, "status": "error"}]}
             elif method == b"host.model.execute":
                 assert request["auth_id"] == "native-account" and request["forced_provider"] == "codex"
                 assert request["entry_protocol"] == request["exit_protocol"] == "openai"

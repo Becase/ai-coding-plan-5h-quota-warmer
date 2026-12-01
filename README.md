@@ -12,6 +12,8 @@
 
 CPA 插件页面使用 CPA 本身的管理密钥；独立部署使用自己的 `QUOTA_WARMER_MANAGEMENT_KEY` 或配置文件中的 `management_key`，环境变量优先。管理密钥用于管理界面鉴权，与预热请求使用的 API Key、账号令牌分开。
 
+插件暂停只停止定时任务，不会停用 CPA 账号。预热始终绑定所选账号；账号存在且未被明确停用时，临时异常、冷却和模型可用性由 CPA 判断。账号缺失、类型不匹配或已停用会分别提示，不自动切换到其他账号。
+
 插件发布覆盖 Linux、macOS、Windows 各 amd64 / arm64，共六个平台。每个平台均在对应 runner 上构建并加载动态库验证，六个 ZIP 的内容与 SHA-256 全部校验通过后才生成 Release 草稿；草稿同时包含 `checksums.txt` 和 `registry.json`。
 
 构建、安装、商店发布步骤及验证进度见 [CPA 插件商店接入分析与验收](01-docs/01-CPA插件商店接入分析与验收-261127-codex.md)。正式商店收录仍需发布 GitHub Release 并完成真实 CPA 安装验收。

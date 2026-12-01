@@ -81,7 +81,7 @@ async function createPage(pluginMode, options = {}) {
       payload = { results: status.last_results?.slice(0, 1), status: currentStatus() };
     }
     else if (endpoint === '/api/logs') payload = { logs: options.logs || [] };
-    else if (endpoint === '/api/accounts') payload = { accounts: [
+    else if (endpoint === '/api/accounts') payload = { accounts: options.cpaAccounts || [
       { id: 'selected/account+one@example.com', provider: 'codex', name: 'CPA account' },
       { id: 'other-account', provider: 'antigravity', name: 'Other account' },
       { id: 'claude-account', provider: 'claude', name: 'Claude account' }
@@ -274,6 +274,29 @@ async function existingSourcesRemainUnchanged() {
   }
 }
 
+async function cpaRuntimeAvailability() {
+  const account = { id: 'selected/account+one@example.com', provider: 'codex', name: 'CPA account' };
+  for (const state of [{ unavailable: true }, { status: 'error' }, { unavailable: true, status: 'error' }, { disabled: true }, { status: 'disabled' }]) {
+    const page = await createPage(true, { cpaAccounts: [{ ...account, ...state }] });
+    const option = page.get('acct-cpa-account').options[1];
+    const disabled = Boolean(state.disabled || state.status === 'disabled');
+    assert.equal(Boolean(option.disabled), disabled, 'Transient state disabled account selection');
+    assert(option.textContent.includes(disabled ? '已停用' : '由 CPA 判断'));
+    if (!disabled) {
+      await selectCPA(page);
+      page.get('acct-model').value = 'test-model';
+      await page.get('save-account').trigger('click');
+      for (const paused of [true, false]) {
+        await page.get('pause-account').trigger('click');
+        const saved = page.config.accounts[0];
+        assert.equal(saved.paused, paused);
+        assert.equal(saved.auth_id, account.id);
+        assert.equal(saved.cpa_provider, account.provider);
+      }
+    }
+  }
+}
+
 async function providerWarmupControls() {
   const first = { provider: 'first', alias: 'First alias', model: 'model-one' };
   const second = { provider: 'second', model: 'model-two' };
@@ -381,6 +404,7 @@ async function pauseAndExecutionSources() {
   await modelFailuresAndCompatibility();
   await pickerLifecycle();
   await existingSourcesRemainUnchanged();
+  await cpaRuntimeAvailability();
   await providerWarmupControls();
   await pauseAndExecutionSources();
   console.log('Standalone and CPA frontend smoke passed');
